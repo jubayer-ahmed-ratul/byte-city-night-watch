@@ -48,8 +48,9 @@ const EVENT_REQUIRED_FIELDS = {
 };
 
 const VALID_RAILS = new Set(['NPSB', 'BEFTN', 'RTGS', 'INTERNAL']);
-const VALID_ENTRY_MODES = new Set(['CHIP', 'CONTACTLESS', 'MAGSTRIPE', 'ECOM', 'MOTO']);
+const VALID_ENTRY_MODES = new Set(['ONLINE', 'POS']);
 const VALID_VERDICTS = new Set(['FRAUD', 'LEGIT']);
+const VALID_DECISIONS = new Set(['APPROVE', 'HOLD', 'DECLINE']);
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -84,6 +85,64 @@ function hasMissingField(obj, fields) {
   return false;
 }
 
+function validateRulesetObject(ruleset) {
+  if (!isPlainObject(ruleset)) {
+    return fail('INVALID_FIELD');
+  }
+
+  if (hasMissingField(ruleset, ['version', 'default', 'rules'])) {
+    return fail('MISSING_FIELD');
+  }
+
+  if (
+    !isNonEmptyString(ruleset.version) ||
+    !isPlainObject(ruleset.default) ||
+    !Array.isArray(ruleset.rules)
+  ) {
+    return fail('INVALID_FIELD');
+  }
+
+  if (hasMissingField(ruleset.default, ['decision', 'reason'])) {
+    return fail('MISSING_FIELD');
+  }
+
+  if (
+    !isNonEmptyString(ruleset.default.decision) ||
+    !VALID_DECISIONS.has(ruleset.default.decision) ||
+    !isNonEmptyString(ruleset.default.reason)
+  ) {
+    return fail('INVALID_FIELD');
+  }
+
+  for (const rule of ruleset.rules) {
+    if (!isPlainObject(rule)) {
+      return fail('INVALID_FIELD');
+    }
+    if (hasMissingField(rule, ['id', 'priority'])) {
+      return fail('MISSING_FIELD');
+    }
+    if (!isNonEmptyString(rule.id) || !Number.isInteger(rule.priority)) {
+      return fail('INVALID_FIELD');
+    }
+    if (rule.enabled !== undefined && typeof rule.enabled !== 'boolean') {
+      return fail('INVALID_FIELD');
+    }
+    const hasRuleBody =
+      isNonEmptyString(rule.text) ||
+      isNonEmptyString(rule.rule) ||
+      isNonEmptyString(rule.statement) ||
+      isPlainObject(rule.condition) ||
+      isNonEmptyString(rule.condition) ||
+      isPlainObject(rule.when) ||
+      isNonEmptyString(rule.when);
+    if (!hasRuleBody) {
+      return fail('INVALID_FIELD');
+    }
+  }
+
+  return { valid: true };
+}
+
 function validateSessionStartConfig(config) {
   if (!isPlainObject(config)) {
     return fail('INVALID_FIELD');
@@ -106,8 +165,7 @@ function validateSessionStartConfig(config) {
     !isValidIsoTimestamp(config.night_end) ||
     !isNonNegativeInt(config.hold_capacity_per_hour) ||
     !isNonNegativeInt(config.gap_timeout_ms) ||
-    !Array.isArray(config.accounts) ||
-    !Array.isArray(config.rules)
+    !Array.isArray(config.accounts)
   ) {
     return fail('INVALID_FIELD');
   }
@@ -118,7 +176,7 @@ function validateSessionStartConfig(config) {
     }
   }
 
-  return { valid: true };
+  return validateRulesetObject(config.rules);
 }
 
 function validateEventSpecificFields(body) {
@@ -130,13 +188,13 @@ function validateEventSpecificFields(body) {
       return { valid: true };
 
     case 'RULES_UPDATE':
-      return Array.isArray(body.rules) ? { valid: true } : fail('INVALID_FIELD');
+      return validateRulesetObject(body.rules);
 
     case 'LOGIN':
       if (
         !isValidCustomer(body.customer) ||
         !isNonEmptyString(body.device_id) ||
-        !isPlainObject(body.geo) ||
+        !isNonEmptyString(body.geo) ||
         typeof body.success !== 'boolean'
       ) {
         return fail('INVALID_FIELD');
@@ -180,7 +238,7 @@ function validateEventSpecificFields(body) {
         !isNonEmptyString(body.rail) ||
         !VALID_RAILS.has(body.rail) ||
         !isNonEmptyString(body.device_id) ||
-        !isPlainObject(body.geo) ||
+        !isNonEmptyString(body.geo) ||
         !isPlainObject(body.counterparty)
       ) {
         return fail('INVALID_FIELD');
@@ -204,7 +262,7 @@ function validateEventSpecificFields(body) {
         !isNonEmptyString(body.account_id) ||
         !isPositiveInt(body.amount) ||
         !isNonEmptyString(body.agent_id) ||
-        !isPlainObject(body.geo)
+        !isNonEmptyString(body.geo)
       ) {
         return fail('INVALID_FIELD');
       }

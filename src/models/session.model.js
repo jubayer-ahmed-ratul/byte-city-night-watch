@@ -56,10 +56,18 @@ const sessionSchema = new mongoose.Schema(
       type: [mongoose.Schema.Types.Mixed],
       default: [],
     },
+    rulesetName: {
+      type: String,
+      default: '',
+    },
     rulesetVersion: {
       type: Number,
       required: true,
       default: 0,
+    },
+    defaultDecision: {
+      decision: { type: String, default: 'APPROVE' },
+      reason: { type: String, default: 'NONE' },
     },
     confirmedFraudPayees: {
       type: [String],
@@ -79,7 +87,17 @@ const sessionSchema = new mongoose.Schema(
       of: processedSeqRecordSchema,
       default: () => new Map(),
     },
+    pendingSeqs: {
+      type: Map,
+      of: Number,
+      default: () => new Map(),
+    },
     highestProcessedSeq: {
+      type: Number,
+      required: true,
+      default: 0,
+    },
+    revision: {
       type: Number,
       required: true,
       default: 0,

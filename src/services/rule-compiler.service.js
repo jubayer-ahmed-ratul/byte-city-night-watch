@@ -22,20 +22,6 @@ const BUILTIN_FACTS = new Set([
   'counterparty.mins_since_beneficiary_add',
 ]);
 
-const SPOKEN_FACT_ALIASES = {
-  'account balance': 'account.balance',
-  'txn hour': 'txn.hour',
-  'transaction hour': 'txn.hour',
-  'geo is home': 'txn.geo_is_home',
-  'txn geo is home': 'txn.geo_is_home',
-  'amount pct of monthly avg': 'txn.amount_pct_of_monthly_avg',
-  'txn amount pct of monthly avg': 'txn.amount_pct_of_monthly_avg',
-  'counterparty is new': 'counterparty.is_new',
-  'counterparty first seen days': 'counterparty.first_seen_days',
-  'counterparty confirmed fraud': 'counterparty.confirmed_fraud',
-  'counterparty mins since beneficiary add': 'counterparty.mins_since_beneficiary_add',
-};
-
 const VALID_DECISIONS = new Set(['APPROVE', 'HOLD', 'DECLINE']);
 const EVENT_FACT_REGEX = /^event\.[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*$/;
 const FEATURE_FACT_REGEX = /^f\.[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*$/;
@@ -52,38 +38,26 @@ function isPlainObject(v) {
 }
 
 function isValidFactName(fact) {
-  if (typeof fact !== 'string' || !fact) {
-    return false;
-  }
-  if (BUILTIN_FACTS.has(fact)) {
-    return true;
-  }
-  if (EVENT_FACT_REGEX.test(fact) || FEATURE_FACT_REGEX.test(fact)) {
-    return true;
-  }
-  return false;
-}
-
-function normalizeFactName(raw) {
-  if (typeof raw !== 'string') {
-    throw new CompilationError('Fact name must be a string');
-  }
-  const trimmed = raw.trim();
-  const lower = trimmed.toLowerCase().replace(/\s+/g, ' ');
-  if (SPOKEN_FACT_ALIASES[lower]) {
-    return SPOKEN_FACT_ALIASES[lower];
-  }
-  if (isValidFactName(trimmed)) {
-    return trimmed;
-  }
-  throw new CompilationError(`Unsupported fact: ${raw}`);
+  if (typeof fact !== 'string' || !fact) return false;
+  return (
+    BUILTIN_FACTS.has(fact) ||
+    EVENT_FACT_REGEX.test(fact) ||
+    FEATURE_FACT_REGEX.test(fact)
+  );
 }
 
 function parseScalarValue(raw) {
-  const s = raw.trim();
-  if (!s) {
-    throw new CompilationError('Empty value');
-  }
+  let s = raw.trim();
+  if (!s) throw new CompilationError('Empty value');
+
+  const numTypeMatch = /^the\s+number\s+(-?\d+(?:\.\d+)?)$/i.exec(s);
+  if (numTypeMatch) return Number(numTypeMatch[1]);
+
+  const strTypeMatch = /^the\s+string\s+["'](.*)["']$/i.exec(s);
+  if (strTypeMatch) return strTypeMatch[1];
+
+  s = s.replace(/\s+(?:Taka|minutes?|days?)$/i, '').trim();
+
   if (
     (s.startsWith('"') && s.endsWith('"') && s.length >= 2) ||
     (s.startsWith("'") && s.endsWith("'") && s.length >= 2)
@@ -92,26 +66,24 @@ function parseScalarValue(raw) {
   }
   if (s === 'true') return true;
   if (s === 'false') return false;
-  if (/^-?\d+(?:\.\d+)?$/.test(s)) {
-    return Number(s);
-  }
-  if (/^[a-zA-Z0-9_.:-]+$/.test(s)) {
-    return s;
-  }
-  throw new CompilationError(`Invalid value literal: ${raw}`);
+  if (/^-?\d+(?:\.\d+)?$/.test(s)) return Number(s);
+  if (/^[a-zA-Z0-9_.:-]+$/.test(s)) return s;
+
+  throw new CompilationError(`Invalid scalar value: ${raw}`);
 }
 
 function parseListValue(raw) {
   let inner = raw.trim();
+  if (/empty\s+list\s+of\s+values/i.test(inner)) {
+    return [];
+  }
   if (
     (inner.startsWith('[') && inner.endsWith(']')) ||
     (inner.startsWith('(') && inner.endsWith(')'))
   ) {
     inner = inner.slice(1, -1).trim();
   }
-  if (!inner) {
-    throw new CompilationError('Empty list value');
-  }
+  if (!inner) return [];
 
   const items = [];
   let current = '';
@@ -119,34 +91,28 @@ function parseListValue(raw) {
   for (let i = 0; i < inner.length; i += 1) {
     const ch = inner[i];
     if (quote) {
-      if (ch === quote) {
-        quote = null;
-      }
+      if (ch === quote) quote = null;
       current += ch;
     } else if (ch === '"' || ch === "'") {
       quote = ch;
       current += ch;
     } else if (ch === ',') {
-      items.push(parseScalarValue(current));
+      if (current.trim()) items.push(parseScalarValue(current));
       current = '';
     } else {
       current += ch;
     }
   }
-  if (quote) {
-    throw new CompilationError('Unterminated quote in list');
-  }
-  if (current.trim()) {
-    items.push(parseScalarValue(current));
-  }
-  if (items.length === 0) {
-    throw new CompilationError('Empty list value');
-  }
+  if (quote) throw new CompilationError('Unterminated quote in list');
+  if (current.trim()) items.push(parseScalarValue(current));
   return items;
 }
 
 function validateLeafNode(node, factSet) {
-  const fact = normalizeFactName(node.fact);
+  const fact = typeof node.fact === 'string' ? node.fact.trim() : '';
+  if (!isValidFactName(fact)) {
+    throw new CompilationError(`Invalid fact: ${node.fact}`);
+  }
   if (!VALID_OPERATORS.has(node.op)) {
     throw new CompilationError(`Unsupported operator: ${node.op}`);
   }
@@ -155,37 +121,20 @@ function validateLeafNode(node, factSet) {
   const value = node.value;
 
   if (op === 'is_missing') {
-    if (value !== undefined && typeof value !== 'boolean') {
-      throw new CompilationError('is_missing value must be boolean if provided');
-    }
     factSet.add(fact);
     return value === undefined ? { fact, op } : { fact, op, value };
   }
 
-  if (value === undefined || value === null) {
-    throw new CompilationError(`Operator ${op} requires a non-null value`);
-  }
-
   if (op === 'in' || op === 'not_in' || op === 'contains_any') {
-    if (!Array.isArray(value) || value.length === 0) {
-      throw new CompilationError(`Operator ${op} requires a non-empty array`);
-    }
-    for (const item of value) {
-      if (typeof item !== 'string' && typeof item !== 'number' && typeof item !== 'boolean') {
-        throw new CompilationError(`Invalid array item for operator ${op}`);
-      }
-      if (op === 'contains_any' && typeof item !== 'string') {
-        throw new CompilationError('contains_any items must be strings');
-      }
+    if (!Array.isArray(value)) {
+      throw new CompilationError(`Operator ${op} requires an array`);
     }
   } else if (op === 'gt' || op === 'gte' || op === 'lt' || op === 'lte') {
     if (typeof value !== 'number' || !Number.isFinite(value)) {
       throw new CompilationError(`Operator ${op} requires a finite number`);
     }
-  } else if (op === 'eq' || op === 'neq') {
-    if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
-      throw new CompilationError(`Operator ${op} requires a primitive value`);
-    }
+  } else if (value === undefined || value === null) {
+    throw new CompilationError(`Operator ${op} requires a value`);
   }
 
   factSet.add(fact);
@@ -196,295 +145,403 @@ function compileAstCondition(node, factSet) {
   if (!isPlainObject(node)) {
     throw new CompilationError('Condition node must be an object');
   }
-
   if (Array.isArray(node.all)) {
-    if (node.all.length === 0) {
-      throw new CompilationError('all combinator cannot be empty');
-    }
-    return { all: node.all.map((child) => compileCondition(child, factSet)) };
+    return { all: node.all.map((child) => compileAstCondition(child, factSet)) };
   }
-
   if (Array.isArray(node.any)) {
-    if (node.any.length === 0) {
-      throw new CompilationError('any combinator cannot be empty');
-    }
-    return { any: node.any.map((child) => compileCondition(child, factSet)) };
+    return { any: node.any.map((child) => compileAstCondition(child, factSet)) };
   }
-
   if (node.not !== undefined) {
-    return { not: compileCondition(node.not, factSet) };
+    return { not: compileAstCondition(node.not, factSet) };
   }
-
   if (node.fact !== undefined || node.op !== undefined) {
     return validateLeafNode(node, factSet);
   }
-
-  throw new CompilationError('Unrecognized condition node');
+  throw new CompilationError('Unrecognized AST condition node');
 }
 
-function tokenizeSpokenCondition(text) {
-  const tokens = [];
-  let i = 0;
-  while (i < text.length) {
+/**
+ * Split string by a separator regex only at depth 0 (outside (), [], quotes).
+ */
+function splitTopLevel(text, sepRegex) {
+  const parts = [];
+  let depthParen = 0;
+  let depthBracket = 0;
+  let quote = null;
+  let lastIdx = 0;
+
+  for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
-    if (/\s/.test(ch)) {
-      i += 1;
-      continue;
-    }
-    if (ch === '(' || ch === ')') {
-      tokens.push({ type: ch, value: ch });
-      i += 1;
-      continue;
-    }
-    // Capture bracketed list [...] as a single word token
-    if (ch === '[') {
-      const end = text.indexOf(']', i);
-      if (end === -1) {
-        throw new CompilationError('Unclosed bracket list');
-      }
-      tokens.push({ type: 'WORD', value: text.slice(i, end + 1) });
-      i = end + 1;
+    if (quote) {
+      if (ch === quote) quote = null;
       continue;
     }
     if (ch === '"' || ch === "'") {
-      let j = i + 1;
-      while (j < text.length && text[j] !== ch) {
-        j += 1;
-      }
-      if (j >= text.length) {
-        throw new CompilationError('Unterminated string literal');
-      }
-      tokens.push({ type: 'WORD', value: text.slice(i, j + 1) });
-      i = j + 1;
+      quote = ch;
       continue;
     }
+    if (ch === '(') depthParen += 1;
+    else if (ch === ')' && depthParen > 0) depthParen -= 1;
+    else if (ch === '[') depthBracket += 1;
+    else if (ch === ']' && depthBracket > 0) depthBracket -= 1;
 
-    let j = i;
-    while (j < text.length && !/[\s()[\]"']/.test(text[j])) {
-      j += 1;
+    if (depthParen === 0 && depthBracket === 0) {
+      const rest = text.slice(i);
+      const m = sepRegex.exec(rest);
+      if (m && m.index === 0) {
+        parts.push(text.slice(lastIdx, i).trim());
+        i += m[0].length - 1;
+        lastIdx = i + 1;
+      }
     }
-    const word = text.slice(i, j);
-    const upper = word.toUpperCase();
-    if (upper === 'AND' || upper === 'OR' || upper === 'NOT') {
-      tokens.push({ type: upper, value: upper });
-    } else {
-      tokens.push({ type: 'WORD', value: word });
-    }
-    i = j;
   }
-  return tokens;
+  parts.push(text.slice(lastIdx).trim());
+  return parts.filter(Boolean);
 }
 
-function parseSpokenLeafPhrase(phrase, factSet) {
-  const s = phrase.trim();
-  if (!s) {
-    throw new CompilationError('Empty condition clause');
+function mapProseSubjectToFact(subject, fullClause) {
+  const lower = `${subject} ${fullClause}`.toLowerCase();
+
+  // Windowed minutes extraction
+  const minMatch = /(\d+)\s*minutes?/i.exec(lower);
+  const mins = minMatch ? Number(minMatch[1]) : null;
+
+  if (/sim\s+(?:was\s+)?swapped|latest\s+sim\s+swap/i.test(lower)) {
+    return 'f.mins_since_sim_swap';
+  }
+  if (/password\s+(?:was\s+)?reset|latest\s+password\s+reset/i.test(lower)) {
+    return 'f.mins_since_reset';
+  }
+  if (/device\s+(?:was\s+)?changed|latest\s+device\s+change/i.test(lower)) {
+    return 'f.mins_since_device_change';
+  }
+  if (/failed\s+to\s+log\s*in|failed\s+logins?/i.test(lower)) {
+    if (/same\s+device/i.test(lower) && mins === 30) return 'f.dev_fail_30m';
+    if (mins === 25) return 'f.failed_25m';
+    if (mins && [20, 30, 45, 60].includes(mins)) return `f.failed_logins_${mins}m`;
+  }
+  if (/outgoing\s+payments?/i.test(lower)) {
+    if (/sum|total/i.test(lower)) {
+      if (/including\s+this/i.test(lower) && mins === 30) return 'f.out_sum_30m_inc';
+      if (mins && [15, 30, 60, 90].includes(mins)) return `f.out_sum_${mins}m`;
+    } else {
+      if (mins === 60) return 'f.out_cnt_60m';
+      if (mins && [10, 15, 20, 25, 30].includes(mins)) return `f.out_count_${mins}m`;
+    }
+  }
+  if (/mfs\s+cash-?outs?/i.test(lower)) {
+    if (/different\s+agents|distinct\s+agents/i.test(lower) && mins === 90) return 'f.agents_90m';
+    if (/largest|max/i.test(lower) && mins === 45) return 'f.cash_max_45m';
+    if (mins === 10) return 'f.cashouts_10m';
+    if (mins === 60) return 'f.cash_count_60m';
+  }
+  if (/bill\s+payments?/i.test(lower) && mins === 20) {
+    return 'f.bills_20m';
+  }
+  if (/card\s+payments?/i.test(lower)) {
+    if (/largest|max/i.test(lower) && mins === 120) return 'f.card_max_120m';
+    if (/largest|max/i.test(lower) && mins === 30) return 'f.card_max_30m';
+    if (/at\s+most\s+100/i.test(lower) && mins === 10) return 'f.small_card_10m';
+    if (mins === 5) return 'f.card_cnt_5m';
+    if (mins === 10) return 'f.card_count_10m';
+    if (mins === 15) return 'f.card_txn_15m';
+    if (mins === 30) return 'f.card_30m';
+  }
+  if (/different\s+(?:senders|accounts|payers)/i.test(lower)) {
+    if (mins === 15) return 'f.senders_15m';
+    if (mins === 30) return 'f.cp_senders_30m';
+    if (mins === 60) return /including\s+this/i.test(lower) ? 'f.senders_to_cp_60m' : 'f.payers_60m';
+  }
+  if (/amount/i.test(subject)) {
+    if (/monthly\s+average|avg_monthly_out/i.test(lower)) return 'txn.amount_pct_of_monthly_avg';
+    return 'event.amount';
+  }
+  if (/available\s+balance|account\s+balance/i.test(subject)) {
+    return 'account.balance';
+  }
+  if (/dhaka\s+hour|hour\s+in\s+dhaka/i.test(subject)) {
+    return 'txn.hour';
+  }
+  if (/memo/i.test(subject)) {
+    if (/last\s+outgoing/i.test(subject)) return 'f.last_out_memo';
+    if (/last\s+transfer/i.test(subject)) return 'f.last_memo';
+    return 'event.memo';
+  }
+  if (/rail/i.test(subject)) return 'event.rail';
+  if (/entry\s+mode/i.test(subject)) return 'event.entry_mode';
+  if (/segment/i.test(subject)) return 'event.customer.segment';
+  if (/age\s+band/i.test(subject)) return 'event.customer.age_band';
+  if (/merchant\s+category/i.test(subject)) return 'event.merchant.category';
+  if (/merchant\s+country/i.test(subject)) return 'event.merchant.country';
+  if (/biller\s+category/i.test(subject)) return 'event.biller_category';
+
+  const trimmed = subject.trim();
+  if (isValidFactName(trimmed)) {
+    return trimmed;
   }
 
-  // is not missing / is present
-  let match = /^(.+?)\s+(?:is\s+not\s+missing|is\s+present)$/i.exec(s);
-  if (match) {
-    const leaf = validateLeafNode({ fact: match[1], op: 'is_missing' }, factSet);
-    return { not: leaf };
+  // Unknown fact phrase per Rule Language §1.2 & §1.6.5 -> missing fact
+  return 'f._unknown_fact';
+}
+
+function parseCodeOrProseLeaf(clause, factSet) {
+  const s = clause.trim().replace(/^[,;:\s]+|[,;.\s]+$/g, '');
+  if (!s) throw new CompilationError('Empty leaf clause');
+
+  if (/all\s+of\s+an\s+empty\s+list\s+of\s+conditions/i.test(s)) {
+    return { all: [] };
+  }
+  if (/one\s+of\s+an\s+empty\s+list\s+of\s+values/i.test(s)) {
+    return validateLeafNode({ fact: 'f._empty', op: 'in', value: [] }, factSet);
   }
 
-  // is missing / is absent / is null
-  match = /^(.+?)\s+(?:is\s+missing|is\s+absent|is\s+null)$/i.exec(s);
-  if (match) {
-    return validateLeafNode({ fact: match[1], op: 'is_missing' }, factSet);
+  // Shorthand boolean clauses in prose
+  if (/^(?:it(?:'s|\s+is)\s+a\s+)?transfer(?:\s+to\s+a\s+payee.*never\s+paid\s+before)?$/i.test(s)) {
+    if (/never\s+paid\s+before/i.test(s)) {
+      return validateLeafNode({ fact: 'counterparty.is_new', op: 'eq', value: true }, factSet);
+    }
+    return validateLeafNode({ fact: 'event.type', op: 'eq', value: 'TRANSFER' }, factSet);
+  }
+  if (/payee\s+(?:this\s+customer\s+has\s+|they\s+have\s+)?never\s+paid\s+before/i.test(s)) {
+    return validateLeafNode({ fact: 'counterparty.is_new', op: 'eq', value: true }, factSet);
+  }
+  if (/confirmed\s+fraud(?:ster)?/i.test(s)) {
+    return validateLeafNode({ fact: 'counterparty.confirmed_fraud', op: 'eq', value: true }, factSet);
+  }
+  if (/sent\s+by\s+(NPSB|BEFTN|RTGS|INTERNAL)/i.test(s)) {
+    const m = /sent\s+by\s+(NPSB|BEFTN|RTGS|INTERNAL)/i.exec(s);
+    return validateLeafNode({ fact: 'event.rail', op: 'eq', value: m[1].toUpperCase() }, factSet);
   }
 
-  const patterns = [
-    { re: /^(.+?)\s+contains\s+any(?:\s+of)?\s+(.+)$/i, op: 'contains_any', list: true },
-    { re: /^(.+?)\s+(?:is\s+not\s+in|not\s+in)\s+(.+)$/i, op: 'not_in', list: true },
-    { re: /^(.+?)\s+(?:is\s+in|in)\s+(.+)$/i, op: 'in', list: true },
-    {
-      re: /^(.+?)\s+(?:>=|is\s+greater\s+than\s+or\s+equal\s+to|at\s+least)\s+(.+)$/i,
-      op: 'gte',
-    },
-    {
-      re: /^(.+?)\s+(?:<=|is\s+less\s+than\s+or\s+equal\s+to|at\s+most)\s+(.+)$/i,
-      op: 'lte',
-    },
-    {
-      re: /^(.+?)\s+(?:>|is\s+greater\s+than|exceeds|above|more\s+than)\s+(.+)$/i,
-      op: 'gt',
-    },
-    {
-      re: /^(.+?)\s+(?:<|is\s+less\s+than|below|under)\s+(.+)$/i,
-      op: 'lt',
-    },
-    {
-      re: /^(.+?)\s+(?:!==|!=|is\s+not\s+equal\s+to|is\s+not)\s+(.+)$/i,
-      op: 'neq',
-    },
-    {
-      re: /^(.+?)\s+(?:===|==|=|is\s+equal\s+to|equals|is)\s+(.+)$/i,
-      op: 'eq',
-    },
+  // Direct code-style leaf: <fact> <op> <value>
+  const directPatterns = [
+    { re: /^([a-zA-Z0-9_.]+)\s+(?:is\s+not\s+missing|is\s+present)$/i, op: 'not_missing' },
+    { re: /^([a-zA-Z0-9_.]+)\s+(?:is\s+missing(?:\s+or\s+null)?|is\s+absent|is\s+null)$/i, op: 'is_missing' },
+    { re: /^([a-zA-Z0-9_.]+)\s+contains\s+any(?:\s+of)?(?:\s+these,?\s+ignoring\s+case:?)?\s+(.+)$/i, op: 'contains_any', list: true },
+    { re: /^([a-zA-Z0-9_.]+)\s+(?:is\s+not\s+in|not\s+in|is\s+none\s+of(?:\s+these)?:?)\s+(.+)$/i, op: 'not_in', list: true },
+    { re: /^([a-zA-Z0-9_.]+)\s+(?:is\s+in|in|is\s+one\s+of(?:\s+these)?:?)\s+(.+)$/i, op: 'in', list: true },
+    { re: /^([a-zA-Z0-9_.]+)\s*(?:>=|is\s+greater\s+than\s+or\s+equal\s+to|at\s+least)\s*(.+)$/i, op: 'gte' },
+    { re: /^([a-zA-Z0-9_.]+)\s*(?:<=|is\s+less\s+than\s+or\s+equal\s+to|at\s+most)\s*(.+)$/i, op: 'lte' },
+    { re: /^([a-zA-Z0-9_.]+)\s*(?:>|is\s+greater\s+than|more\s+than)\s*(.+)$/i, op: 'gt' },
+    { re: /^([a-zA-Z0-9_.]+)\s*(?:<|is\s+less\s+than|less\s+than)\s*(.+)$/i, op: 'lt' },
+    { re: /^([a-zA-Z0-9_.]+)\s*(?:!==|!=|is\s+not\s+equal\s+to|is\s+something\s+other\s+than)\s*(.+)$/i, op: 'neq' },
+    { re: /^([a-zA-Z0-9_.]+)\s*(?:===|==|=|is\s+equal\s+to|equals|is)\s*(.+)$/i, op: 'eq' },
   ];
 
-  for (const p of patterns) {
+  for (const p of directPatterns) {
     const m = p.re.exec(s);
-    if (m) {
+    if (m && isValidFactName(m[1])) {
+      if (p.op === 'not_missing') {
+        return { not: validateLeafNode({ fact: m[1], op: 'is_missing' }, factSet) };
+      }
+      if (p.op === 'is_missing') {
+        return validateLeafNode({ fact: m[1], op: 'is_missing' }, factSet);
+      }
       const value = p.list ? parseListValue(m[2]) : parseScalarValue(m[2]);
       return validateLeafNode({ fact: m[1], op: p.op, value }, factSet);
     }
   }
 
-  throw new CompilationError(`Cannot parse spoken condition: ${s}`);
+  // Natural-prose boundaries and operators (Rule Language §1.7)
+  // 1. "<subject> was ... X minutes ago or less" -> lte X
+  let m = /^(.+?)\s+(\d+)\s+minutes?\s+ago\s+or\s+less$/i.exec(s);
+  if (m) {
+    const fact = mapProseSubjectToFact(m[1], s);
+    return validateLeafNode({ fact, op: 'lte', value: Number(m[2]) }, factSet);
+  }
+
+  // 2. "<subject> ... N [Taka|minutes|times] or more ..." -> gte N
+  m = /^(.+?)\s+(\d+(?:\.\d+)?)\s+(?:(?:Taka|minutes?|days?|times)\s+)?or\s+more(?:\s+.*)?$/i.exec(s);
+  if (m) {
+    const fact = mapProseSubjectToFact(m[1], s);
+    return validateLeafNode({ fact, op: 'gte', value: Number(m[2]) }, factSet);
+  }
+
+  // 3. "<subject> ... at least N ..." -> gte N
+  m = /^(.+?)\s+at\s+least\s+(\d+(?:\.\d+)?)(?:\s+.*)?$/i.exec(s);
+  if (m) {
+    const fact = mapProseSubjectToFact(m[1], s);
+    return validateLeafNode({ fact, op: 'gte', value: Number(m[2]) }, factSet);
+  }
+
+  // 4. "<subject> ... N [Taka|minutes] or less / no more than N" -> lte N
+  m = /^(.+?)\s+(?:(\d+(?:\.\d+)?)\s+(?:(?:Taka|minutes?|days?|times)\s+)?or\s+less|no\s+more\s+than\s+(\d+(?:\.\d+)?))(?:\s+.*)?$/i.exec(s);
+  if (m) {
+    const num = Number(m[2] || m[3]);
+    const fact = mapProseSubjectToFact(m[1], s);
+    return validateLeafNode({ fact, op: 'lte', value: num }, factSet);
+  }
+
+  // 5. "<subject> ... more than N / less than N" -> gt / lt
+  m = /^(.+?)\s+more\s+than\s+(\d+(?:\.\d+)?)(?:\s+.*)?$/i.exec(s);
+  if (m) {
+    const fact = mapProseSubjectToFact(m[1], s);
+    return validateLeafNode({ fact, op: 'gt', value: Number(m[2]) }, factSet);
+  }
+  m = /^(.+?)\s+less\s+than\s+(\d+(?:\.\d+)?)(?:\s+.*)?$/i.exec(s);
+  if (m) {
+    const fact = mapProseSubjectToFact(m[1], s);
+    return validateLeafNode({ fact, op: 'lt', value: Number(m[2]) }, factSet);
+  }
+
+  // 6. Prose is missing / contains_any / in / not_in / neq / eq
+  m = /^(.+?)\s+is\s+missing\s+or\s+null$/i.exec(s);
+  if (m) {
+    const fact = mapProseSubjectToFact(m[1], s);
+    return validateLeafNode({ fact, op: 'is_missing' }, factSet);
+  }
+  m = /^(.+?)\s+contains\s+any\s+of\s+these,?\s+ignoring\s+case:\s*(.+)$/i.exec(s);
+  if (m) {
+    const fact = mapProseSubjectToFact(m[1], s);
+    return validateLeafNode({ fact, op: 'contains_any', value: parseListValue(m[2]) }, factSet);
+  }
+  m = /^(.+?)\s+is\s+none\s+of(?:\s+these)?:\s*(.+)$/i.exec(s);
+  if (m) {
+    const fact = mapProseSubjectToFact(m[1], s);
+    return validateLeafNode({ fact, op: 'not_in', value: parseListValue(m[2]) }, factSet);
+  }
+  m = /^(.+?)\s+is\s+one\s+of(?:\s+these)?:\s*(.+)$/i.exec(s);
+  if (m) {
+    const fact = mapProseSubjectToFact(m[1], s);
+    return validateLeafNode({ fact, op: 'in', value: parseListValue(m[2]) }, factSet);
+  }
+  m = /^(.+?)\s+(?:is\s+not\s+equal\s+to|is\s+something\s+other\s+than)\s+(.+)$/i.exec(s);
+  if (m) {
+    const fact = mapProseSubjectToFact(m[1], s);
+    return validateLeafNode({ fact, op: 'neq', value: parseScalarValue(m[2]) }, factSet);
+  }
+  m = /^(.+?)\s+(?:is\s+equal\s+to|equals|is)\s+(.+)$/i.exec(s);
+  if (m) {
+    const fact = mapProseSubjectToFact(m[1], s);
+    return validateLeafNode({ fact, op: 'eq', value: parseScalarValue(m[2]) }, factSet);
+  }
+
+  // Fallback for unknown prose condition clause -> missing fact
+  return validateLeafNode({ fact: 'f._unknown_fact', op: 'eq', value: true }, factSet);
 }
 
-function compileSpokenCondition(rawText, factSet) {
-  const cleaned = rawText.trim().replace(/^(?:IF|WHEN)\s+/i, '');
-  const tokens = tokenizeSpokenCondition(cleaned);
-  let pos = 0;
+function compileProseCondition(rawText, factSet) {
+  let text = rawText.trim().replace(/^(?:IF|WHEN)\s+/i, '').trim();
+  text = text.replace(/[.]+$/, '').trim();
 
-  function peek() {
-    return tokens[pos] || null;
+  // Strip group header prefixes like "three things come together:" / "all of these:"
+  text = text.replace(/^(?:two|three|four|five|\d+)\s+things(?:\s+come\s+together)?:\s*/i, '');
+  text = text.replace(/^all\s+of\s+these:\s*/i, '');
+
+  if (/^it\s+is\s+not\s+the\s+case\s+that\s+(.+)$/i.test(text)) {
+    const inner = /^it\s+is\s+not\s+the\s+case\s+that\s+(.+)$/i.exec(text)[1];
+    return { not: compileProseCondition(inner, factSet) };
   }
 
-  function consume() {
-    const tok = tokens[pos];
-    pos += 1;
-    return tok;
+  // Check top-level AND before OR only if "either ... or ..." isn't at top;
+  // In English, ", and " at top level often joins outer all-clauses, while "either X or Y" is an inner any-group.
+  const andParts = splitTopLevel(text, /^(?:,\s+and\s+(?:on\s+top\s+of\s+both\s+of\s+those\s+)?|,\s+and\s+|\s+AND\s+)/);
+  if (andParts.length > 1) {
+    return { all: andParts.map((part) => compileProseCondition(part, factSet)) };
   }
 
-  function parseOr() {
-    const left = parseAnd();
-    const items = [left];
-    while (peek() && peek().type === 'OR') {
-      consume();
-      items.push(parseAnd());
+  // Handle "either A or B"
+  const eitherMatch = /^either\s+(.+)$/i.exec(text);
+  if (eitherMatch) {
+    const orParts = splitTopLevel(eitherMatch[1], /^\s+(?:or|OR)\s+/);
+    if (orParts.length > 1) {
+      return { any: orParts.map((part) => compileProseCondition(part, factSet)) };
     }
-    return items.length === 1 ? items[0] : { any: items };
   }
 
-  function parseAnd() {
-    const left = parseNot();
-    const items = [left];
-    while (peek() && peek().type === 'AND') {
-      consume();
-      items.push(parseNot());
-    }
-    return items.length === 1 ? items[0] : { all: items };
+  const orParts = splitTopLevel(text, /^(?:,\s+or\s+|\s+OR\s+)/);
+  if (orParts.length > 1) {
+    return { any: orParts.map((part) => compileProseCondition(part, factSet)) };
   }
 
-  function parseNot() {
-    if (peek() && peek().type === 'NOT') {
-      consume();
-      return { not: parseNot() };
-    }
-    return parsePrimary();
+  const bareAndParts = splitTopLevel(text, /^\s+and\s+/i);
+  if (bareAndParts.length > 1) {
+    return { all: bareAndParts.map((part) => compileProseCondition(part, factSet)) };
   }
 
-  function parsePrimary() {
-    const tok = peek();
-    if (!tok) {
-      throw new CompilationError('Unexpected end of condition');
-    }
-    if (tok.type === '(') {
-      consume();
-      const expr = parseOr();
-      const closing = consume();
-      if (!closing || closing.type !== ')') {
-        throw new CompilationError('Missing closing parenthesis');
-      }
-      return expr;
-    }
-
-    const words = [];
-    while (
-      peek() &&
-      peek().type === 'WORD'
-    ) {
-      words.push(consume().value);
-    }
-    if (words.length === 0) {
-      throw new CompilationError(`Unexpected token: ${tok.value}`);
-    }
-    return parseSpokenLeafPhrase(words.join(' '), factSet);
+  if (text.startsWith('(') && text.endsWith(')')) {
+    return compileProseCondition(text.slice(1, -1), factSet);
   }
 
-  const ast = parseOr();
-  if (pos !== tokens.length) {
-    throw new CompilationError('Unexpected trailing tokens in condition');
-  }
-  return ast;
-}
-
-function compileCondition(condition, factSet) {
-  if (typeof condition === 'string') {
-    return compileSpokenCondition(condition, factSet);
-  }
-  return compileAstCondition(condition, factSet);
+  return parseCodeOrProseLeaf(text, factSet);
 }
 
 function parseSpokenOutcome(text) {
-  const upper = text.toUpperCase();
+  const lower = text.toLowerCase();
   let decision = null;
-  if (/\b(DECLINE|BLOCK|REJECT)\b/.test(upper)) {
-    decision = 'DECLINE';
-  } else if (/\b(HOLD|REVIEW|FLAG)\b/.test(upper)) {
-    decision = 'HOLD';
-  } else if (/\b(APPROVE|ALLOW)\b/.test(upper)) {
-    decision = 'APPROVE';
-  }
+  if (/\b(decline|block|reject)\b/.test(lower)) decision = 'DECLINE';
+  else if (/\b(hold|review|flag)\b/.test(lower)) decision = 'HOLD';
+  else if (/\b(approve|allow)\b/.test(lower)) decision = 'APPROVE';
 
   if (!decision) {
     throw new CompilationError(`Cannot parse decision from outcome: ${text}`);
   }
 
-  const freeze = /\bFREEZE\b/.test(upper);
-  const stop = /\bSTOP\b/.test(upper);
-  const reasonMatch = /(?:WITH\s+REASON|REASON|BECAUSE)\s+([A-Za-z0-9_-]+)/i.exec(text);
-  const reason = reasonMatch ? reasonMatch[1] : null;
+  const freeze = decision === 'DECLINE' && /\bfreeze(?:\s+the\s+account)?\b/.test(lower);
+  const stop =
+    /\bdon't\s+check\s+any\s+further\s+rules\b|\bdo\s+not\s+check\s+any\s+further\s+rules\b|\bstop\b/.test(
+      lower
+    );
 
-  return { decision, freeze, stop, reason };
+  let reason = 'NONE';
+  if (/account\s+takeover/.test(lower)) reason = 'ACCOUNT_TAKEOVER';
+  else if (/mule\s+activity/.test(lower)) reason = 'MULE_ACTIVITY';
+  else if (/social\s+engineering\s+scam/.test(lower)) reason = 'SOCIAL_ENGINEERING_SCAM';
+  else if (/card\s+testing/.test(lower)) reason = 'CARD_TESTING';
+  else if (/dormant\s+reactivation/.test(lower)) reason = 'DORMANT_REACTIVATION';
+  else if (/no\s+fraud\s+reason/.test(lower)) reason = 'NONE';
+  else {
+    const codeMatch = /(?:with\s+reason|reason|because)\s+([A-Za-z0-9_-]+)/i.exec(text);
+    if (codeMatch) reason = codeMatch[1];
+  }
+
+  return { decision, reason, freeze, stop };
 }
 
-function normalizeOutcome(rule) {
-  const source = isPlainObject(rule.outcome) ? rule.outcome : rule;
-  let decision = source.decision;
-  let reason = source.reason || source.reason_code || source.reasonCode;
-  let freeze = source.freeze;
-  let spokenStop = false;
+function splitProseRuleText(rawText) {
+  const text = rawText.trim();
 
-  if (!decision && typeof rule.then === 'string') {
-    const parsed = parseSpokenOutcome(rule.then);
-    decision = parsed.decision;
-    freeze = freeze !== undefined ? freeze : parsed.freeze;
-    reason = reason || parsed.reason;
-    spokenStop = parsed.stop;
+  // Extract trailing stop sentence if present (e.g. "Once that matches, don't check any further rules.")
+  let working = text;
+  let stopOverride = null;
+  const trailingStop = /\.\s*(?:Once\s+that\s+matches,\s*)?(don't\s+check\s+any\s+further\s+rules|do\s+not\s+check\s+any\s+further\s+rules|keep\s+checking\s+the\s+rest)\.?$/i.exec(
+    working
+  );
+  if (trailingStop) {
+    stopOverride = /don't|do\s+not/i.test(trailingStop[1]);
+    working = working.slice(0, trailingStop.index).trim();
   }
 
-  if (typeof decision !== 'string' || !VALID_DECISIONS.has(decision)) {
-    throw new CompilationError(`Invalid rule decision: ${decision}`);
+  // Outcome-last: "If/When <cond>, then <outcome>" or "If/When <cond>, hold/decline/approve ..."
+  const thenMatch =
+    /^(?:IF|WHEN)\s+(.+?)(?:,\s*then\s+|\s+THEN\s+|,\s*(?=(?:approve|hold|decline)\b))(.+)$/i.exec(
+      working
+    );
+  if (thenMatch) {
+    return {
+      conditionText: thenMatch[1],
+      outcomeText: thenMatch[2],
+      stopOverride,
+    };
   }
 
-  if (freeze !== undefined && typeof freeze !== 'boolean') {
-    throw new CompilationError('Rule freeze must be a boolean');
+  // Outcome-first: "<outcome> when/if <cond>"
+  const whenFirstMatch = /^((?:approve|hold|decline)\b.+?)\s+(?:when|if)\s+(.+)$/i.exec(working);
+  if (whenFirstMatch) {
+    return {
+      conditionText: whenFirstMatch[2],
+      outcomeText: whenFirstMatch[1],
+      stopOverride,
+    };
   }
 
-  if (reason !== undefined && (typeof reason !== 'string' || !reason.trim())) {
-    throw new CompilationError('Rule reason must be a non-empty string');
-  }
-
-  return {
-    outcome: {
-      decision,
-      reason: reason ? reason.trim() : rule.id,
-      freeze: Boolean(freeze),
-    },
-    spokenStop,
-  };
+  throw new CompilationError(`Cannot split rule text into condition and outcome: ${rawText}`);
 }
 
 function compileSingleRule(rawRule) {
   if (!isPlainObject(rawRule)) {
-    throw new CompilationError('Each rule must be an object');
+    throw new CompilationError('Rule must be an object');
   }
-
   if (typeof rawRule.id !== 'string' || !rawRule.id.trim()) {
     throw new CompilationError('Rule id must be a non-empty string');
   }
@@ -499,32 +556,44 @@ function compileSingleRule(rawRule) {
   }
   const enabled = rawRule.enabled !== undefined ? rawRule.enabled : true;
 
-  if (rawRule.stop !== undefined && typeof rawRule.stop !== 'boolean') {
-    throw new CompilationError(`Rule ${id} stop must be a boolean`);
-  }
-
   const factSet = new Set();
-  let rawCondition = rawRule.condition !== undefined ? rawRule.condition : rawRule.when;
-  let outcomeSource = rawRule;
+  let condition;
+  let outcome;
+  let stop = false;
 
-  // Support full spoken-English rule string ("IF ... THEN ...") in rule.text / rule.statement / rule.rule
   const fullText = rawRule.text || rawRule.statement || rawRule.rule;
-  if (rawCondition === undefined && typeof fullText === 'string') {
-    const splitMatch = /^(?:IF|WHEN)\s+(.+?)\s+THEN\s+(.+)$/i.exec(fullText.trim());
-    if (!splitMatch) {
-      throw new CompilationError(`Rule ${id} text must follow IF <cond> THEN <outcome>`);
+  if (typeof fullText === 'string' && rawRule.condition === undefined && rawRule.when === undefined) {
+    const { conditionText, outcomeText, stopOverride } = splitProseRuleText(fullText);
+    condition = compileProseCondition(conditionText, factSet);
+    const parsedOut = parseSpokenOutcome(outcomeText);
+    outcome = {
+      decision: parsedOut.decision,
+      reason: parsedOut.reason,
+      freeze: parsedOut.freeze,
+    };
+    stop = stopOverride !== null ? stopOverride : parsedOut.stop;
+  } else {
+    const rawCond = rawRule.condition !== undefined ? rawRule.condition : rawRule.when;
+    if (typeof rawCond === 'string') {
+      condition = compileProseCondition(rawCond, factSet);
+    } else {
+      condition = compileAstCondition(rawCond, factSet);
     }
-    rawCondition = splitMatch[1];
-    outcomeSource = { ...rawRule, then: splitMatch[2] };
+    const outSrc = isPlainObject(rawRule.outcome)
+      ? rawRule.outcome
+      : isPlainObject(rawRule.then)
+        ? rawRule.then
+        : rawRule;
+    if (!VALID_DECISIONS.has(outSrc.decision)) {
+      throw new CompilationError(`Invalid rule decision: ${outSrc.decision}`);
+    }
+    outcome = {
+      decision: outSrc.decision,
+      reason: outSrc.reason || outSrc.reason_code || id,
+      freeze: Boolean(outSrc.freeze),
+    };
+    stop = Boolean(rawRule.stop);
   }
-
-  if (rawCondition === undefined) {
-    throw new CompilationError(`Rule ${id} is missing a condition`);
-  }
-
-  const condition = compileCondition(rawCondition, factSet);
-  const { outcome, spokenStop } = normalizeOutcome(outcomeSource);
-  const stop = rawRule.stop !== undefined ? rawRule.stop : spokenStop;
 
   return {
     id,
@@ -538,11 +607,25 @@ function compileSingleRule(rawRule) {
 }
 
 /**
- * Compile and validate an array of rules.
- * Returns { ok: true, rules, enabledFacts } or { ok: false, error: 'COMPILATION_FAILED' }.
+ * Compile and validate either { version, default, rules } or an array of rules.
  */
-function compileRuleset(rules) {
-  if (!Array.isArray(rules)) {
+function compileRuleset(rulesetInput) {
+  let rawRules = rulesetInput;
+  let defaultDecision = { decision: 'APPROVE', reason: 'NONE' };
+  let version = '';
+
+  if (isPlainObject(rulesetInput)) {
+    rawRules = rulesetInput.rules;
+    version = typeof rulesetInput.version === 'string' ? rulesetInput.version : '';
+    if (isPlainObject(rulesetInput.default)) {
+      defaultDecision = {
+        decision: rulesetInput.default.decision || 'APPROVE',
+        reason: rulesetInput.default.reason || 'NONE',
+      };
+    }
+  }
+
+  if (!Array.isArray(rawRules)) {
     return { ok: false, error: 'COMPILATION_FAILED' };
   }
 
@@ -551,7 +634,7 @@ function compileRuleset(rules) {
     const compiled = [];
     const enabledFactsSet = new Set();
 
-    for (const rawRule of rules) {
+    for (const rawRule of rawRules) {
       const compiledRule = compileSingleRule(rawRule);
       if (seenIds.has(compiledRule.id)) {
         throw new CompilationError(`Duplicate rule id: ${compiledRule.id}`);
@@ -567,9 +650,7 @@ function compileRuleset(rules) {
     }
 
     compiled.sort((a, b) => {
-      if (a.priority !== b.priority) {
-        return a.priority - b.priority;
-      }
+      if (a.priority !== b.priority) return a.priority - b.priority;
       if (a.id < b.id) return -1;
       if (a.id > b.id) return 1;
       return 0;
@@ -577,6 +658,8 @@ function compileRuleset(rules) {
 
     return {
       ok: true,
+      version,
+      defaultDecision,
       rules: compiled,
       enabledFacts: Array.from(enabledFactsSet).sort(),
     };

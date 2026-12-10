@@ -15,24 +15,15 @@ function getCustomerId(customer) {
   if (!customer) return null;
   if (typeof customer === 'string') return customer;
   if (typeof customer === 'object') {
-    return customer.customer_id || customer.id || null;
+    return customer.id || customer.customer_id || null;
   }
   return null;
 }
 
-function getAccount(session, accountId) {
-  if (!session || !session.accounts || !accountId) return null;
-  if (session.accounts instanceof Map) {
-    return session.accounts.get(accountId) || null;
-  }
-  if (typeof session.accounts === 'object') {
-    return Object.prototype.hasOwnProperty.call(session.accounts, accountId)
-      ? session.accounts[accountId]
-      : null;
-  }
-  return null;
-}
-
+/**
+ * History is every valid, non-duplicate event already processed in this night,
+ * in seq/ts order, whatever decision it got. Never uses received_at.
+ */
 function getPriorChronologicalEvents(session, currentEvent) {
   const currentMs = parseTimestampMs(currentEvent && currentEvent.ts);
   if (currentMs === null || !session || !Array.isArray(session.events)) {
@@ -51,92 +42,96 @@ function getPriorChronologicalEvents(session, currentEvent) {
     });
 }
 
-function parseWindowMs(suffix) {
-  const m = /^(\d+)([mhd])$/i.exec(suffix);
-  if (!m) return null;
-  const n = Number(m[1]);
-  const unit = m[2].toLowerCase();
-  if (unit === 'm') return n * 60 * 1000;
-  if (unit === 'h') return n * 60 * 60 * 1000;
-  if (unit === 'd') return n * 24 * 60 * 60 * 1000;
-  return null;
+function getWindowEvents(priorEvents, currentMs, minutes, includeCurrent, currentEvent) {
+  const cutoffMs = currentMs - minutes * 60 * 1000;
+  const list = priorEvents.filter((prior) => {
+    const ms = parseTimestampMs(prior.ts);
+    return ms !== null && ms >= cutoffMs && ms <= currentMs;
+  });
+  if (includeCurrent && currentEvent) {
+    list.push({
+      seq: currentEvent.seq,
+      ts: currentEvent.ts,
+      type: currentEvent.type,
+      payload: currentEvent,
+    });
+  }
+  return list;
 }
 
-function getCounterpartyKey(obj) {
-  if (!obj || typeof obj !== 'object') return null;
-  return obj.account_id || obj.id || obj.iban || obj.phone || null;
+function getPayload(e) {
+  return e && e.payload ? e.payload : e;
 }
 
 function computeBuiltinFacts(enabledFacts, event, session, priorEvents) {
   const facts = {};
   const need = new Set(enabledFacts);
-  const account = getAccount(session, event.account_id);
   const customerId = getCustomerId(event.customer);
-  const cpKey = getCounterpartyKey(event.counterparty);
+  const isMoneyOut = MONEY_OUT_TYPES.has(event.type);
+  const isTransfer = event.type === 'TRANSFER';
 
   if (need.has('txn.geo_is_home')) {
-    const homeCountry =
-      (account && account.home_geo && account.home_geo.country) ||
-      (account && account.home_country) ||
-      (event.customer && typeof event.customer === 'object' && event.customer.home_country) ||
-      null;
-    const txnCountry = event.geo && event.geo.country ? event.geo.country : null;
-    facts['txn.geo_is_home'] =
-      homeCountry && txnCountry ? homeCountry === txnCountry : null;
+    const homeGeo =
+      event.customer && typeof event.customer === 'object' ? event.customer.home_geo : null;
+    if (isMoneyOut && typeof event.geo === 'string' && typeof homeGeo === 'string') {
+      facts['txn.geo_is_home'] = event.geo === homeGeo;
+    } else {
+      facts['txn.geo_is_home'] = null;
+    }
   }
 
   if (need.has('txn.amount_pct_of_monthly_avg')) {
-    const monthlyAvg =
-      (account && typeof account.monthly_avg === 'number' ? account.monthly_avg : null) ??
-      (event.customer &&
+    const avgMonthlyOut =
+      event.customer &&
       typeof event.customer === 'object' &&
-      typeof event.customer.monthly_avg === 'number'
-        ? event.customer.monthly_avg
-        : null);
-    if (monthlyAvg && monthlyAvg > 0 && typeof event.amount === 'number') {
-      facts['txn.amount_pct_of_monthly_avg'] = (event.amount / monthlyAvg) * 100;
+      typeof event.customer.avg_monthly_out === 'number'
+        ? event.customer.avg_monthly_out
+        : null;
+    if (isMoneyOut && typeof event.amount === 'number' && avgMonthlyOut !== null) {
+      facts['txn.amount_pct_of_monthly_avg'] = Math.floor(
+        (event.amount * 100) / Math.max(1, avgMonthlyOut)
+      );
     } else {
       facts['txn.amount_pct_of_monthly_avg'] = null;
     }
   }
 
-  if (need.has('counterparty.is_new') || need.has('counterparty.first_seen_days')) {
-    if (!cpKey) {
-      if (need.has('counterparty.is_new')) facts['counterparty.is_new'] = null;
-      if (need.has('counterparty.first_seen_days')) facts['counterparty.first_seen_days'] = null;
+  if (need.has('counterparty.is_new')) {
+    if (!isTransfer || !event.counterparty || typeof event.counterparty !== 'object') {
+      facts['counterparty.is_new'] = null;
     } else {
-      let firstSeenTs = null;
-      for (const prior of priorEvents) {
-        const p = prior.payload || prior;
-        if (customerId && getCustomerId(p.customer) !== customerId) continue;
-        const pCpKey =
-          getCounterpartyKey(p.counterparty) || getCounterpartyKey(p.beneficiary);
-        if (pCpKey === cpKey) {
-          firstSeenTs = prior.ts;
-          break;
-        }
-      }
-      if (need.has('counterparty.is_new')) {
-        facts['counterparty.is_new'] = firstSeenTs === null;
-      }
-      if (need.has('counterparty.first_seen_days')) {
-        facts['counterparty.first_seen_days'] =
-          firstSeenTs !== null ? diffDays(firstSeenTs, event.ts) : null;
-      }
+      facts['counterparty.is_new'] = event.counterparty.first_seen === null;
+    }
+  }
+
+  if (need.has('counterparty.first_seen_days')) {
+    const firstSeen =
+      isTransfer && event.counterparty && typeof event.counterparty.first_seen === 'string'
+        ? event.counterparty.first_seen
+        : null;
+    if (!firstSeen) {
+      facts['counterparty.first_seen_days'] = null;
+    } else {
+      const firstSeenTs = firstSeen.includes('T') ? firstSeen : `${firstSeen}T00:00:00+06:00`;
+      facts['counterparty.first_seen_days'] = diffDays(firstSeenTs, event.ts);
     }
   }
 
   if (need.has('counterparty.mins_since_beneficiary_add')) {
-    if (!cpKey) {
+    const cpAccountId =
+      isTransfer && event.counterparty && typeof event.counterparty.account_id === 'string'
+        ? event.counterparty.account_id
+        : null;
+    if (!cpAccountId) {
       facts['counterparty.mins_since_beneficiary_add'] = null;
     } else {
       let lastAddTs = null;
       for (let i = priorEvents.length - 1; i >= 0; i -= 1) {
         const prior = priorEvents[i];
         if (prior.type !== 'BENEFICIARY_ADD') continue;
-        const p = prior.payload || prior;
+        const p = getPayload(prior);
         if (customerId && getCustomerId(p.customer) !== customerId) continue;
-        if (getCounterpartyKey(p.beneficiary) === cpKey) {
+        if (p.beneficiary && p.beneficiary.account_id === cpAccountId) {
           lastAddTs = prior.ts;
           break;
         }
@@ -149,119 +144,373 @@ function computeBuiltinFacts(enabledFacts, event, session, priorEvents) {
   return facts;
 }
 
-function computeSingleFeature(featureName, event, priorEvents) {
-  const name = featureName.slice(2); // strip "f."
-  const customerId = getCustomerId(event.customer);
-  const currentMs = parseTimestampMs(event.ts);
-
-  // Recency features: mins_since_<event_type>
-  if (name === 'mins_since_sim_swap' || name === 'mins_since_password_reset' ||
-      name === 'mins_since_device_change' || name === 'mins_since_login') {
-    const targetType = name.replace('mins_since_', '').toUpperCase();
-    for (let i = priorEvents.length - 1; i >= 0; i -= 1) {
-      const prior = priorEvents[i];
-      if (prior.type !== targetType) continue;
-      const p = prior.payload || prior;
-      if (customerId && getCustomerId(p.customer) !== customerId) continue;
-      return diffMinutes(prior.ts, event.ts);
-    }
-    return null;
-  }
-
-  if (name === 'device_is_new' || name === 'is_new_device') {
-    if (!event.device_id) return null;
-    for (const prior of priorEvents) {
-      const p = prior.payload || prior;
-      if (customerId && getCustomerId(p.customer) !== customerId) continue;
-      if (p.device_id === event.device_id || p.new_device_id === event.device_id || p.old_device_id === event.device_id) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  // Windowed aggregation features: <metric>_<N><m|h|d>
-  const winMatch = /^(txns|txn_count|transfers|cashouts|amount_sum|spend|failed_logins|distinct_payees|distinct_devices)_(\d+[mhd])$/i.exec(name);
-  if (winMatch && currentMs !== null) {
-    const metric = winMatch[1].toLowerCase();
-    const windowMs = parseWindowMs(winMatch[2]);
-    if (windowMs === null) return null;
-    const cutoffMs = currentMs - windowMs;
-
-    const inWindow = priorEvents.filter((prior) => {
-      const ms = parseTimestampMs(prior.ts);
-      return ms !== null && ms >= cutoffMs && ms <= currentMs;
-    });
-
-    if (metric === 'txns' || metric === 'txn_count') {
-      return inWindow.filter((e) => {
-        const p = e.payload || e;
-        return MONEY_OUT_TYPES.has(e.type) && p.account_id === event.account_id;
-      }).length;
-    }
-
-    if (metric === 'transfers') {
-      return inWindow.filter((e) => {
-        const p = e.payload || e;
-        return e.type === 'TRANSFER' && p.account_id === event.account_id;
-      }).length;
-    }
-
-    if (metric === 'cashouts') {
-      return inWindow.filter((e) => {
-        const p = e.payload || e;
-        return e.type === 'MFS_CASHOUT' && p.account_id === event.account_id;
-      }).length;
-    }
-
-    if (metric === 'amount_sum' || metric === 'spend') {
-      return inWindow.reduce((sum, e) => {
-        const p = e.payload || e;
-        if (MONEY_OUT_TYPES.has(e.type) && p.account_id === event.account_id && typeof p.amount === 'number') {
-          return sum + p.amount;
-        }
-        return sum;
-      }, 0);
-    }
-
-    if (metric === 'failed_logins') {
-      return inWindow.filter((e) => {
-        const p = e.payload || e;
-        if (e.type !== 'LOGIN' || p.success !== false) return false;
-        return !customerId || getCustomerId(p.customer) === customerId;
-      }).length;
-    }
-
-    if (metric === 'distinct_payees') {
-      const payees = new Set();
-      for (const e of inWindow) {
-        const p = e.payload || e;
-        if (e.type === 'TRANSFER' && p.account_id === event.account_id) {
-          const key = getCounterpartyKey(p.counterparty);
-          if (key) payees.add(key);
-        }
-      }
-      return payees.size;
-    }
-
-    if (metric === 'distinct_devices') {
-      const devices = new Set();
-      for (const e of inWindow) {
-        const p = e.payload || e;
-        if (customerId && getCustomerId(p.customer) !== customerId) continue;
-        if (p.device_id) devices.add(p.device_id);
-        if (p.new_device_id) devices.add(p.new_device_id);
-      }
-      return devices.size;
+function distinctCount(events, keyExtractor) {
+  const seen = new Set();
+  for (const e of events) {
+    const val = keyExtractor(e);
+    if (val !== undefined && val !== null) {
+      seen.add(`${typeof val}:${String(val)}`);
     }
   }
-
-  return null;
+  return seen.size;
 }
 
-/**
- * Compute requested f.* features from session history and current event (using ts order).
- */
+function maxAmount(events) {
+  let maxVal = null;
+  for (const e of events) {
+    const amt = getPayload(e).amount;
+    if (typeof amt === 'number' && (maxVal === null || amt > maxVal)) {
+      maxVal = amt;
+    }
+  }
+  return maxVal;
+}
+
+function sumAmount(events) {
+  let sum = 0;
+  for (const e of events) {
+    const amt = getPayload(e).amount;
+    if (typeof amt === 'number') {
+      sum += amt;
+    }
+  }
+  return sum;
+}
+
+function computeSingleFeature(featureName, event, priorEvents) {
+  const name = featureName.slice(2);
+  const customerId = getCustomerId(event.customer);
+  const accountId = event.account_id || null;
+  const cardId = event.card_id || null;
+  const deviceId = event.device_id || null;
+  const cpAccountId =
+    event.counterparty && typeof event.counterparty.account_id === 'string'
+      ? event.counterparty.account_id
+      : null;
+  const currentMs = parseTimestampMs(event.ts);
+  if (currentMs === null) return null;
+
+  // Dynamic windowed features
+  let match = /^failed_logins_(20|30|45|60)m$/.exec(name);
+  if (match) {
+    if (!customerId) return null;
+    const win = getWindowEvents(priorEvents, currentMs, Number(match[1]), false);
+    return win.filter((e) => {
+      const p = getPayload(e);
+      return e.type === 'LOGIN' && p.success === false && getCustomerId(p.customer) === customerId;
+    }).length;
+  }
+
+  match = /^out_count_(10|15|20|25|30)m$/.exec(name);
+  if (match) {
+    if (!accountId) return null;
+    const win = getWindowEvents(priorEvents, currentMs, Number(match[1]), false);
+    return win.filter((e) => MONEY_OUT_TYPES.has(e.type) && getPayload(e).account_id === accountId).length;
+  }
+
+  match = /^out_sum_(15|30|60|90)m$/.exec(name);
+  if (match) {
+    if (!accountId) return null;
+    const win = getWindowEvents(priorEvents, currentMs, Number(match[1]), false);
+    return sumAmount(
+      win.filter((e) => MONEY_OUT_TYPES.has(e.type) && getPayload(e).account_id === accountId)
+    );
+  }
+
+  switch (name) {
+    case 'agents_90m': {
+      if (!accountId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 90, true, event);
+      return distinctCount(
+        win.filter((e) => e.type === 'MFS_CASHOUT' && getPayload(e).account_id === accountId),
+        (e) => getPayload(e).agent_id
+      );
+    }
+
+    case 'bills_20m': {
+      if (!accountId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 20, false);
+      return win.filter((e) => e.type === 'BILL_PAY' && getPayload(e).account_id === accountId).length;
+    }
+
+    case 'card_30m':
+    case 'card_cnt_5m':
+    case 'card_count_10m':
+    case 'card_txn_15m': {
+      if (!cardId) return null;
+      const mins =
+        name === 'card_30m' ? 30 : name === 'card_cnt_5m' ? 5 : name === 'card_count_10m' ? 10 : 15;
+      const win = getWindowEvents(priorEvents, currentMs, mins, false);
+      return win.filter((e) => e.type === 'CARD_TXN' && getPayload(e).card_id === cardId).length;
+    }
+
+    case 'card_max_120m': {
+      if (!cardId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 120, true, event);
+      return maxAmount(win.filter((e) => e.type === 'CARD_TXN' && getPayload(e).card_id === cardId));
+    }
+
+    case 'card_max_30m': {
+      if (!cardId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 30, false);
+      return maxAmount(win.filter((e) => e.type === 'CARD_TXN' && getPayload(e).card_id === cardId));
+    }
+
+    case 'cash_count_60m': {
+      if (!customerId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 60, false);
+      return win.filter(
+        (e) => e.type === 'MFS_CASHOUT' && getCustomerId(getPayload(e).customer) === customerId
+      ).length;
+    }
+
+    case 'cash_max_45m': {
+      if (!accountId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 45, false);
+      return maxAmount(win.filter((e) => e.type === 'MFS_CASHOUT' && getPayload(e).account_id === accountId));
+    }
+
+    case 'cashouts_10m': {
+      if (!accountId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 10, false);
+      return win.filter((e) => e.type === 'MFS_CASHOUT' && getPayload(e).account_id === accountId).length;
+    }
+
+    case 'cp_senders_30m':
+    case 'senders_15m':
+    case 'senders_to_cp_60m':
+    case 'payers_60m': {
+      if (!cpAccountId) return null;
+      const includeCurrent = name !== 'payers_60m';
+      const mins = name === 'cp_senders_30m' ? 30 : name === 'senders_15m' ? 15 : 60;
+      const win = getWindowEvents(priorEvents, currentMs, mins, includeCurrent, event);
+      return distinctCount(
+        win.filter(
+          (e) =>
+            e.type === 'TRANSFER' &&
+            getPayload(e).counterparty &&
+            getPayload(e).counterparty.account_id === cpAccountId
+        ),
+        (e) => getPayload(e).account_id
+      );
+    }
+
+    case 'cust_amt_60m': {
+      if (!customerId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 60, false);
+      return sumAmount(
+        win.filter(
+          (e) =>
+            (e.type === 'TRANSFER' || e.type === 'LOGIN') &&
+            getCustomerId(getPayload(e).customer) === customerId
+        )
+      );
+    }
+
+    case 'dev_big_60m': {
+      if (!deviceId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 60, false);
+      return win.filter((e) => {
+        const p = getPayload(e);
+        return (
+          (e.type === 'TRANSFER' || e.type === 'MFS_CASHOUT') &&
+          p.device_id === deviceId &&
+          typeof p.amount === 'number' &&
+          p.amount >= 10000
+        );
+      }).length;
+    }
+
+    case 'dev_fail_30m': {
+      if (!deviceId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 30, false);
+      return win.filter((e) => {
+        const p = getPayload(e);
+        return e.type === 'LOGIN' && p.device_id === deviceId && p.success === false;
+      }).length;
+    }
+
+    case 'dev_people_60m': {
+      if (!deviceId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 60, false);
+      return distinctCount(
+        win.filter(
+          (e) => (e.type === 'LOGIN' || e.type === 'TRANSFER') && getPayload(e).device_id === deviceId
+        ),
+        (e) => getCustomerId(getPayload(e).customer)
+      );
+    }
+
+    case 'devices_60m': {
+      if (!customerId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 60, false);
+      return distinctCount(
+        win.filter((e) => e.type === 'LOGIN' && getCustomerId(getPayload(e).customer) === customerId),
+        (e) => getPayload(e).device_id
+      );
+    }
+
+    case 'failed_25m': {
+      if (!customerId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 25, false);
+      return win.filter((e) => {
+        const p = getPayload(e);
+        return e.type === 'LOGIN' && p.success === false && getCustomerId(p.customer) === customerId;
+      }).length;
+    }
+
+    case 'last_memo': {
+      if (!accountId) return null;
+      for (let i = priorEvents.length - 1; i >= 0; i -= 1) {
+        const e = priorEvents[i];
+        const p = getPayload(e);
+        if (e.type === 'TRANSFER' && p.account_id === accountId) {
+          return p.memo !== undefined && p.memo !== null ? p.memo : null;
+        }
+      }
+      return null;
+    }
+
+    case 'last_out_memo': {
+      if (!accountId) return null;
+      for (let i = priorEvents.length - 1; i >= 0; i -= 1) {
+        const e = priorEvents[i];
+        const p = getPayload(e);
+        if ((e.type === 'TRANSFER' || e.type === 'MFS_CASHOUT') && p.account_id === accountId) {
+          return p.memo !== undefined && p.memo !== null ? p.memo : null;
+        }
+      }
+      return null;
+    }
+
+    case 'last_reset_method': {
+      if (!customerId) return null;
+      for (let i = priorEvents.length - 1; i >= 0; i -= 1) {
+        const e = priorEvents[i];
+        const p = getPayload(e);
+        if (e.type === 'PASSWORD_RESET' && getCustomerId(p.customer) === customerId) {
+          return p.method !== undefined && p.method !== null ? p.method : null;
+        }
+      }
+      return null;
+    }
+
+    case 'mins_since_device_change':
+    case 'mins_since_reset':
+    case 'mins_since_sim_swap': {
+      if (!customerId) return null;
+      const targetType =
+        name === 'mins_since_device_change'
+          ? 'DEVICE_CHANGE'
+          : name === 'mins_since_reset'
+            ? 'PASSWORD_RESET'
+            : 'SIM_SWAP';
+      for (let i = priorEvents.length - 1; i >= 0; i -= 1) {
+        const e = priorEvents[i];
+        if (e.type === targetType && getCustomerId(getPayload(e).customer) === customerId) {
+          return diffMinutes(e.ts, event.ts);
+        }
+      }
+      return null;
+    }
+
+    case 'mins_since_fail':
+    case 'mins_since_login': {
+      if (!customerId) return null;
+      const targetSuccess = name === 'mins_since_login';
+      for (let i = priorEvents.length - 1; i >= 0; i -= 1) {
+        const e = priorEvents[i];
+        const p = getPayload(e);
+        if (
+          e.type === 'LOGIN' &&
+          p.success === targetSuccess &&
+          getCustomerId(p.customer) === customerId
+        ) {
+          return diffMinutes(e.ts, event.ts);
+        }
+      }
+      return null;
+    }
+
+    case 'mins_since_out': {
+      if (!accountId) return null;
+      for (let i = priorEvents.length - 1; i >= 0; i -= 1) {
+        const e = priorEvents[i];
+        if (MONEY_OUT_TYPES.has(e.type) && getPayload(e).account_id === accountId) {
+          return diffMinutes(e.ts, event.ts);
+        }
+      }
+      return null;
+    }
+
+    case 'new_device': {
+      if (!customerId) return null;
+      for (let i = priorEvents.length - 1; i >= 0; i -= 1) {
+        const e = priorEvents[i];
+        const p = getPayload(e);
+        if (e.type === 'DEVICE_CHANGE' && getCustomerId(p.customer) === customerId) {
+          return p.new_device_id !== undefined && p.new_device_id !== null
+            ? p.new_device_id
+            : null;
+        }
+      }
+      return null;
+    }
+
+    case 'out_cnt_60m': {
+      if (!accountId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 60, false);
+      return win.filter((e) => MONEY_OUT_TYPES.has(e.type) && getPayload(e).account_id === accountId).length;
+    }
+
+    case 'out_new_sum_90m': {
+      if (!accountId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 90, false);
+      return sumAmount(
+        win.filter((e) => {
+          const p = getPayload(e);
+          return (
+            e.type === 'TRANSFER' &&
+            p.account_id === accountId &&
+            (!p.counterparty || p.counterparty.first_seen === null || p.counterparty.first_seen === undefined)
+          );
+        })
+      );
+    }
+
+    case 'out_sum_30m_inc': {
+      if (!accountId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 30, true, event);
+      return sumAmount(
+        win.filter((e) => MONEY_OUT_TYPES.has(e.type) && getPayload(e).account_id === accountId)
+      );
+    }
+
+    case 'small_card_10m': {
+      if (!cardId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 10, false);
+      return win.filter((e) => {
+        const p = getPayload(e);
+        return (
+          e.type === 'CARD_TXN' &&
+          p.card_id === cardId &&
+          typeof p.amount === 'number' &&
+          p.amount <= 100
+        );
+      }).length;
+    }
+
+    case 'tr_max_60m': {
+      if (!accountId) return null;
+      const win = getWindowEvents(priorEvents, currentMs, 60, false);
+      return maxAmount(win.filter((e) => e.type === 'TRANSFER' && getPayload(e).account_id === accountId));
+    }
+
+    default:
+      return null;
+  }
+}
+
 function computeFeatures(requestedFeatures, event, session) {
   const features = {};
   if (!Array.isArray(requestedFeatures) || requestedFeatures.length === 0) {
@@ -279,9 +528,6 @@ function computeFeatures(requestedFeatures, event, session) {
   return features;
 }
 
-/**
- * Compute both derived built-in facts and f.* features for enabled rules.
- */
 function computeFeaturesAndFacts(enabledFacts, event, session) {
   const list = Array.isArray(enabledFacts) ? enabledFacts : [];
   const priorEvents = getPriorChronologicalEvents(session, event);

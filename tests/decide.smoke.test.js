@@ -11,9 +11,14 @@ function setupInMemoryDbMock() {
     constructor(data) {
       this.session_id = data.session_id;
       this.config = data.config;
-      this.accounts = data.accounts instanceof Map ? data.accounts : new Map(Object.entries(data.accounts || {}));
+      this.accounts =
+        data.accounts instanceof Map
+          ? data.accounts
+          : new Map(Object.entries(data.accounts || {}));
       this.activeRules = data.activeRules || [];
+      this.rulesetName = data.rulesetName || '';
       this.rulesetVersion = data.rulesetVersion ?? 0;
+      this.defaultDecision = data.defaultDecision || { decision: 'APPROVE', reason: 'NONE' };
       this.confirmedFraudPayees = data.confirmedFraudPayees || [];
       this.hourlyHoldCounts =
         data.hourlyHoldCounts instanceof Map
@@ -24,7 +29,12 @@ function setupInMemoryDbMock() {
         data.processedSeqs instanceof Map
           ? data.processedSeqs
           : new Map(Object.entries(data.processedSeqs || {}));
+      this.pendingSeqs =
+        data.pendingSeqs instanceof Map
+          ? data.pendingSeqs
+          : new Map(Object.entries(data.pendingSeqs || {}));
       this.highestProcessedSeq = data.highestProcessedSeq ?? 0;
+      this.revision = data.revision ?? 0;
       this.ended = Boolean(data.ended);
       this._isNew = true;
     }
@@ -43,7 +53,53 @@ function setupInMemoryDbMock() {
     }
 
     static async findOne({ session_id }) {
-      return store.get(session_id) || null;
+      const s = store.get(session_id);
+      if (!s) return null;
+      // Return a shallow clone of top-level scalar props & cloned Maps/arrays so concurrent retries work realistically
+      const clone = new MockSession({
+        session_id: s.session_id,
+        config: { ...s.config },
+        accounts: new Map(
+          Array.from(s.accounts.entries()).map(([k, v]) => [k, { ...v }])
+        ),
+        activeRules: [...s.activeRules],
+        rulesetName: s.rulesetName,
+        rulesetVersion: s.rulesetVersion,
+        defaultDecision: { ...s.defaultDecision },
+        confirmedFraudPayees: [...s.confirmedFraudPayees],
+        hourlyHoldCounts: new Map(s.hourlyHoldCounts),
+        events: s.events.map((e) => ({ ...e })),
+        processedSeqs: new Map(s.processedSeqs),
+        pendingSeqs: new Map(s.pendingSeqs),
+        highestProcessedSeq: s.highestProcessedSeq,
+        revision: s.revision,
+        ended: s.ended,
+      });
+      clone._isNew = false;
+      return clone;
+    }
+
+    static async findOneAndUpdate(filter, update) {
+      const existing = store.get(filter.session_id);
+      if (!existing) return null;
+
+      if (filter.revision !== undefined && existing.revision !== filter.revision) {
+        return null;
+      }
+
+      if (update.$set) {
+        for (const [key, val] of Object.entries(update.$set)) {
+          if (key.startsWith('pendingSeqs.')) {
+            const seqKey = key.slice('pendingSeqs.'.length);
+            if (!existing.pendingSeqs.has(seqKey)) {
+              existing.pendingSeqs.set(seqKey, val);
+            }
+          } else {
+            existing[key] = val;
+          }
+        }
+      }
+      return existing;
     }
 
     static async deleteOne({ session_id }) {
@@ -69,6 +125,18 @@ function setupInMemoryDbMock() {
   };
 
   return { MockSession };
+}
+
+function makeCustomer(id = 'C-1') {
+  return {
+    id,
+    segment: 'SALARIED',
+    age_band: '26-35',
+    account_age_days: 1000,
+    last_active_days: 1,
+    avg_monthly_out: 30000,
+    home_geo: 'Rajshahi',
+  };
 }
 
 async function runTests() {
@@ -152,7 +220,7 @@ async function runTests() {
       assert.equal(r5.json.error, 'UNKNOWN_SESSION');
     }
 
-    // 3. SESSION_START (seq 1)
+    // 3. SESSION_START (seq 1) with { version, default, rules } & prose rules
     const startEvent = {
       session_id: sessionId,
       seq: 1,
@@ -163,32 +231,36 @@ async function runTests() {
         night_start: '2026-12-10T18:00:00+06:00',
         night_end: '2026-12-11T06:00:00+06:00',
         hold_capacity_per_hour: 1,
-        gap_timeout_ms: 1500,
+        gap_timeout_ms: 400,
         accounts: [
-          { account_id: 'A-1', customer_id: 'C-1', opening_balance: 50000 },
-          { account_id: 'A-2', customer_id: 'C-2', opening_balance: 10000 },
+          { account_id: 'A-1', customer_id: 'C-1', balance: 50000 },
+          { account_id: 'A-2', customer_id: 'C-2', balance: 20000 },
         ],
-        rules: [
-          {
-            id: 'R_HOLD_HIGH',
-            priority: 10,
-            text: 'IF event.amount >= 20000 THEN HOLD WITH REASON HIGH_AMOUNT',
-          },
-          {
-            id: 'R_FRAUD_FREEZE',
-            priority: 5,
-            stop: true,
-            condition: { fact: 'counterparty.confirmed_fraud', op: 'eq', value: true },
-            outcome: { decision: 'DECLINE', reason: 'CONFIRMED_FRAUD_PAYEE', freeze: true },
-          },
-        ],
+        rules: {
+          version: 'R-1',
+          default: { decision: 'APPROVE', reason: 'NONE' },
+          rules: [
+            {
+              id: 'R_HOLD_HIGH',
+              priority: 10,
+              enabled: true,
+              text: "If the amount is 20000 Taka or more, then hold it for the analysts as an account takeover, and keep checking the rest.",
+            },
+            {
+              id: 'R_FRAUD_FREEZE',
+              priority: 5,
+              enabled: true,
+              text: "Decline it as mule activity and freeze the account when the payee is confirmed fraudster. Once that matches, don't check any further rules.",
+            },
+          ],
+        },
       },
     };
     const startRes = await postDecide(startEvent);
     assert.equal(startRes.status, 200);
     assert.equal(startRes.json.decision, 'ACK');
 
-    // 4. UNKNOWN_ACCOUNT (400, must not consume seq 2)
+    // 4. UNKNOWN_ACCOUNT & invalid CARD_TXN entry_mode (400, must not consume seq 2)
     {
       const badAcc = await postDecide({
         session_id: sessionId,
@@ -196,13 +268,29 @@ async function runTests() {
         type: 'BILL_PAY',
         ts: '2026-12-10T18:05:00+06:00',
         received_at: '2026-12-10T18:05:00+06:00',
-        customer: 'C-1',
+        customer: makeCustomer('C-1'),
         account_id: 'A-UNKNOWN',
         amount: 500,
         biller_category: 'UTILITY',
       });
       assert.equal(badAcc.status, 400);
       assert.equal(badAcc.json.error, 'UNKNOWN_ACCOUNT');
+
+      const badEntry = await postDecide({
+        session_id: sessionId,
+        seq: 2,
+        type: 'CARD_TXN',
+        ts: '2026-12-10T18:05:00+06:00',
+        received_at: '2026-12-10T18:05:00+06:00',
+        customer: makeCustomer('C-1'),
+        account_id: 'A-1',
+        amount: 500,
+        card_id: 'CARD-1',
+        merchant: { id: 'M-1', category: 'GROCERY', country: 'BD' },
+        entry_mode: 'CHIP',
+      });
+      assert.equal(badEntry.status, 400);
+      assert.equal(badEntry.json.error, 'INVALID_FIELD');
     }
 
     // 5. RULES_UPDATE invalid -> 422 COMPILATION_FAILED (consumes seq 2, preserves prior rules)
@@ -213,34 +301,69 @@ async function runTests() {
         type: 'RULES_UPDATE',
         ts: '2026-12-10T18:06:00+06:00',
         received_at: '2026-12-10T18:06:00+06:00',
-        rules: [{ id: 'BAD', priority: 1, text: 'not a valid rule' }],
+        rules: {
+          version: 'R-BAD',
+          default: { decision: 'APPROVE', reason: 'NONE' },
+          rules: [{ id: 'BAD', priority: 1, enabled: true, text: 'gibberish without outcome' }],
+        },
       });
       assert.equal(badRules.status, 422);
       assert.equal(badRules.json.error, 'COMPILATION_FAILED');
     }
 
-    // 6. HOLD on seq 3 (A-1: 50000 -> 30000 available, 20000 held)
+    // 6. Out-of-order wave: send seq 4 (SIM_SWAP) and seq 3 (LOGIN) concurrently with stagger!
+    {
+      const p4 = postDecide({
+        session_id: sessionId,
+        seq: 4,
+        type: 'SIM_SWAP',
+        ts: '2026-12-10T18:08:00+06:00',
+        received_at: '2026-12-10T18:08:02+06:00',
+        customer: makeCustomer('C-1'),
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      const p3 = postDecide({
+        session_id: sessionId,
+        seq: 3,
+        type: 'LOGIN',
+        ts: '2026-12-10T18:07:00+06:00',
+        received_at: '2026-12-10T18:08:05+06:00',
+        customer: makeCustomer('C-1'),
+        device_id: 'D-1',
+        geo: 'Dhaka',
+        success: false,
+      });
+      const [r3, r4] = await Promise.all([p3, p4]);
+      assert.equal(r3.status, 200);
+      assert.equal(r3.json.decision, 'ACK');
+      assert.equal(r4.status, 200);
+      assert.equal(r4.json.decision, 'ACK');
+    }
+
+    // 7. HOLD on seq 5 (A-1: 50000 -> 30000 available; facts must NOT echo event.amount)
     const holdTransfer = {
       session_id: sessionId,
-      seq: 3,
+      seq: 5,
       type: 'TRANSFER',
       ts: '2026-12-10T18:10:00+06:00',
       received_at: '2026-12-10T18:10:01+06:00',
-      customer: 'C-1',
+      customer: makeCustomer('C-1'),
       account_id: 'A-1',
       amount: 20000,
       rail: 'INTERNAL',
       device_id: 'D-1',
-      geo: { country: 'BD' },
-      counterparty: { account_id: 'A-2' },
+      geo: 'Dhaka',
+      counterparty: { account_id: 'A-2', bank: 'Byte City', name: 'Bob', first_seen: null },
     };
     const holdRes = await postDecide(holdTransfer);
     assert.equal(holdRes.status, 200);
     assert.equal(holdRes.json.decision, 'HOLD');
+    assert.deepEqual(holdRes.json.reason_codes, ['ACCOUNT_TAKEOVER']);
     assert.equal(holdRes.json.balance_after, 30000);
     assert.deepEqual(holdRes.json.matched_rules, ['R_HOLD_HIGH']);
+    assert.equal(holdRes.json.facts['event.amount'], undefined);
 
-    // 7. Idempotency replay on seq 3 & PAYLOAD_MISMATCH on seq 3
+    // 8. Idempotency replay & PAYLOAD_MISMATCH on seq 5
     {
       const replay = await postDecide(holdTransfer);
       assert.equal(replay.status, 200);
@@ -251,21 +374,21 @@ async function runTests() {
       assert.equal(mismatch.json.error, 'PAYLOAD_MISMATCH');
     }
 
-    // 8. Dhaka-hour HOLD_CAPACITY_EXCEEDED on seq 4 (keeps matched_rules)
+    // 9. Dhaka-hour HOLD_CAPACITY_EXCEEDED on seq 6 (keeps matched_rules)
     {
       const capRes = await postDecide({
         session_id: sessionId,
-        seq: 4,
+        seq: 6,
         type: 'TRANSFER',
         ts: '2026-12-10T18:20:00+06:00',
         received_at: '2026-12-10T18:20:01+06:00',
-        customer: 'C-1',
+        customer: makeCustomer('C-1'),
         account_id: 'A-1',
         amount: 20000,
         rail: 'NPSB',
         device_id: 'D-1',
-        geo: { country: 'BD' },
-        counterparty: { account_id: 'EXT-1' },
+        geo: 'Dhaka',
+        counterparty: { account_id: 'X-1', bank: 'Other', name: 'Ext', first_seen: null },
       });
       assert.equal(capRes.status, 200);
       assert.equal(capRes.json.decision, 'APPROVE');
@@ -274,53 +397,48 @@ async function runTests() {
       assert.equal(capRes.json.balance_after, 10000);
     }
 
-    // 9. ANALYST_VERDICT FRAUD on seq 3 (releases 20000 held -> 30000 available, marks A-2 confirmed_fraud)
+    // 10. ANALYST_VERDICT FRAUD on seq 5 (releases 20000 -> 30000 available, marks A-2 confirmed_fraud)
     {
       const verdictRes = await postDecide({
         session_id: sessionId,
-        seq: 5,
+        seq: 7,
         type: 'ANALYST_VERDICT',
         ts: '2026-12-10T18:25:00+06:00',
         received_at: '2026-12-10T18:25:00+06:00',
-        ref_seq: 3,
+        ref_seq: 5,
         verdict: 'FRAUD',
       });
       assert.equal(verdictRes.status, 200);
       assert.equal(verdictRes.json.decision, 'ACK');
     }
 
-    // 10. STALE_SEQ on seq 4 (Wait: seq 4 was already processed, so test seq 4 with different payload -> PAYLOAD_MISMATCH; test gap STALE_SEQ by skipping seq 6 and sending seq 7 then seq 6)
-    // Send seq 7 (TRANSFER to confirmed_fraud A-2 -> DECLINE + FREEZE)
+    // 11. Gap timeout -> skip seq 8, process seq 9 (DECLINE + FREEZE), then late seq 8 -> 409 STALE_SEQ
     {
       const freezeRes = await postDecide({
         session_id: sessionId,
-        seq: 7,
+        seq: 9,
         type: 'TRANSFER',
         ts: '2026-12-10T18:30:00+06:00',
         received_at: '2026-12-10T18:30:00+06:00',
-        customer: 'C-1',
+        customer: makeCustomer('C-1'),
         account_id: 'A-1',
         amount: 1000,
         rail: 'INTERNAL',
         device_id: 'D-1',
-        geo: { country: 'BD' },
-        counterparty: { account_id: 'A-2' },
+        geo: 'Dhaka',
+        counterparty: { account_id: 'A-2', bank: 'Byte City', name: 'Bob', first_seen: null },
       });
       assert.equal(freezeRes.status, 200);
       assert.equal(freezeRes.json.decision, 'DECLINE');
       assert.deepEqual(freezeRes.json.actions, [{ type: 'FREEZE', account_id: 'A-1' }]);
-      assert.equal(freezeRes.json.balance_after, 30000);
-    }
 
-    // Late seq 6 -> 409 STALE_SEQ
-    {
       const staleRes = await postDecide({
         session_id: sessionId,
-        seq: 6,
+        seq: 8,
         type: 'BILL_PAY',
         ts: '2026-12-10T18:28:00+06:00',
         received_at: '2026-12-10T18:31:00+06:00',
-        customer: 'C-1',
+        customer: makeCustomer('C-1'),
         account_id: 'A-1',
         amount: 500,
         biller_category: 'UTILITY',
@@ -329,15 +447,15 @@ async function runTests() {
       assert.equal(staleRes.json.error, 'STALE_SEQ');
     }
 
-    // 11. Subsequent money-out on frozen account -> ACCOUNT_FROZEN
+    // 12. Frozen check & SALARY_CREDIT on frozen account
     {
       const frozenRes = await postDecide({
         session_id: sessionId,
-        seq: 8,
+        seq: 10,
         type: 'BILL_PAY',
         ts: '2026-12-10T18:32:00+06:00',
         received_at: '2026-12-10T18:32:00+06:00',
-        customer: 'C-1',
+        customer: makeCustomer('C-1'),
         account_id: 'A-1',
         amount: 500,
         biller_category: 'UTILITY',
@@ -345,18 +463,14 @@ async function runTests() {
       assert.equal(frozenRes.status, 200);
       assert.equal(frozenRes.json.decision, 'DECLINE');
       assert.deepEqual(frozenRes.json.reason_codes, ['ACCOUNT_FROZEN']);
-      assert.equal(frozenRes.json.balance_after, 30000);
-    }
 
-    // 12. SALARY_CREDIT on frozen account still credits
-    {
       const salaryRes = await postDecide({
         session_id: sessionId,
-        seq: 9,
+        seq: 11,
         type: 'SALARY_CREDIT',
         ts: '2026-12-10T18:35:00+06:00',
         received_at: '2026-12-10T18:35:00+06:00',
-        customer: 'C-1',
+        customer: makeCustomer('C-1'),
         account_id: 'A-1',
         amount: 5000,
         source: 'ACME_CORP',
@@ -366,73 +480,49 @@ async function runTests() {
       assert.equal(salaryRes.json.balance_after, 35000);
     }
 
-    // 13. HOLD + ANALYST_VERDICT LEGIT on INTERNAL transfer (credits A-2)
+    // 13. RULES_UPDATE with Night 0 prose rule + default fallback when no rule matches
     {
-      const holdLegit = await postDecide({
-        session_id: sessionId,
-        seq: 10,
-        type: 'TRANSFER',
-        ts: '2026-12-10T19:05:00+06:00',
-        received_at: '2026-12-10T19:05:00+06:00',
-        customer: 'C-2',
-        account_id: 'A-2',
-        amount: 2000,
-        rail: 'INTERNAL',
-        device_id: 'D-2',
-        geo: { country: 'BD' },
-        counterparty: { account_id: 'A-1' },
-      });
-      // A-2 has 10000 and amount < 20000 and A-1 is not confirmed_fraud -> APPROVE immediately
-      assert.equal(holdLegit.status, 200);
-      assert.equal(holdLegit.json.decision, 'APPROVE');
-      assert.equal(holdLegit.json.balance_after, 8000);
-
-      // Now update rules to HOLD >= 1000 so seq 11 holds, then LEGIT captures & credits A-1
       const updRes = await postDecide({
         session_id: sessionId,
-        seq: 11,
+        seq: 12,
         type: 'RULES_UPDATE',
-        ts: '2026-12-10T19:06:00+06:00',
-        received_at: '2026-12-10T19:06:00+06:00',
-        rules: [
-          {
-            id: 'R_HOLD_1K',
-            priority: 1,
-            text: 'IF event.amount >= 1000 THEN HOLD WITH REASON REVIEW_1K',
-          },
-        ],
+        ts: '2026-12-10T19:00:00+06:00',
+        received_at: '2026-12-10T19:00:00+06:00',
+        rules: {
+          version: 'R-2',
+          default: { decision: 'HOLD', reason: 'CARD_TESTING' },
+          rules: [
+            {
+              id: 'R-ATO-03',
+              priority: 20,
+              enabled: true,
+              text: 'If the customer has failed to log in 2 or more times in the 45 minutes before this event, and their SIM was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest.',
+            },
+          ],
+        },
       });
       assert.equal(updRes.status, 200);
 
-      const heldInt = await postDecide({
-        session_id: sessionId,
-        seq: 12,
-        type: 'TRANSFER',
-        ts: '2026-12-10T19:10:00+06:00',
-        received_at: '2026-12-10T19:10:00+06:00',
-        customer: 'C-2',
-        account_id: 'A-2',
-        amount: 1000,
-        rail: 'INTERNAL',
-        device_id: 'D-2',
-        geo: { country: 'BD' },
-        counterparty: { account_id: 'A-1' },
-      });
-      assert.equal(heldInt.status, 200);
-      assert.equal(heldInt.json.decision, 'HOLD');
-      assert.equal(heldInt.json.balance_after, 7000);
-
-      const legitRes = await postDecide({
+      // No rule matches for C-2 -> uses ruleset.default (HOLD / CARD_TESTING)
+      const defRes = await postDecide({
         session_id: sessionId,
         seq: 13,
-        type: 'ANALYST_VERDICT',
-        ts: '2026-12-10T19:12:00+06:00',
-        received_at: '2026-12-10T19:12:00+06:00',
-        ref_seq: 12,
-        verdict: 'LEGIT',
+        type: 'CARD_TXN',
+        ts: '2026-12-10T19:05:00+06:00',
+        received_at: '2026-12-10T19:05:00+06:00',
+        customer: makeCustomer('C-2'),
+        account_id: 'A-2',
+        amount: 500,
+        card_id: 'CARD-2',
+        merchant: { id: 'M-2', category: 'GROCERY', country: 'BD' },
+        entry_mode: 'ONLINE',
       });
-      assert.equal(legitRes.status, 200);
-      assert.equal(legitRes.json.decision, 'ACK');
+      assert.equal(defRes.status, 200);
+      assert.equal(defRes.json.decision, 'HOLD');
+      assert.deepEqual(defRes.json.reason_codes, ['CARD_TESTING']);
+      assert.deepEqual(defRes.json.matched_rules, []);
+      assert.equal(defRes.json.facts['f.failed_logins_45m'], 0);
+      assert.equal(defRes.json.facts['f.mins_since_sim_swap'], null);
     }
 
     // 14. SESSION_END

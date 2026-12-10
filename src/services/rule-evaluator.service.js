@@ -71,16 +71,20 @@ function resolveFact(factName, context) {
   }
 
   if (factName === 'counterparty.confirmed_fraud') {
+    if (!event || event.type !== 'TRANSFER') {
+      return null;
+    }
     const cpAccountId =
-      event && event.counterparty && typeof event.counterparty.account_id === 'string'
+      event.counterparty && typeof event.counterparty.account_id === 'string'
         ? event.counterparty.account_id
         : null;
     if (!cpAccountId) {
       return null;
     }
-    const list = session && Array.isArray(session.confirmedFraudPayees)
-      ? session.confirmedFraudPayees
-      : [];
+    const list =
+      session && Array.isArray(session.confirmedFraudPayees)
+        ? session.confirmedFraudPayees
+        : [];
     return list.includes(cpAccountId);
   }
 
@@ -147,28 +151,23 @@ function evaluateLeaf(leaf, factValues) {
       return value.some((item) => typeof item === typeof factVal && item === factVal);
 
     case 'not_in':
-      if (!Array.isArray(value) || value.length === 0) {
+      if (!Array.isArray(value)) {
         return false;
       }
-      if (!value.some((item) => typeof item === typeof factVal)) {
-        return false;
+      if (value.length === 0) {
+        return true;
       }
       return value.every((item) => typeof item !== typeof factVal || item !== factVal);
 
-    case 'contains_any':
-      if (!Array.isArray(value) || value.length === 0) {
+    case 'contains_any': {
+      if (!Array.isArray(value) || value.length === 0 || typeof factVal !== 'string') {
         return false;
       }
-      if (typeof factVal === 'string') {
-        const lowerFact = factVal.toLowerCase();
-        return value.some(
-          (item) => typeof item === 'string' && lowerFact.includes(item.toLowerCase())
-        );
-      }
-      if (Array.isArray(factVal)) {
-        return value.some((item) => factVal.includes(item));
-      }
-      return false;
+      const normFact = factVal.normalize('NFC').toLowerCase();
+      return value.some(
+        (item) => typeof item === 'string' && normFact.includes(item.normalize('NFC').toLowerCase())
+      );
+    }
 
     default:
       return false;
@@ -222,9 +221,14 @@ function evaluateRules(compiledRules, context = {}) {
   });
 
   const enabledFacts = collectEnabledFacts(rules);
-  const factValues = {};
+  const evalFacts = {};
+  const responseFacts = {};
   for (const factName of enabledFacts) {
-    factValues[factName] = resolveFact(factName, context);
+    const val = resolveFact(factName, context);
+    evalFacts[factName] = val;
+    if (!factName.startsWith('event.')) {
+      responseFacts[factName] = val;
+    }
   }
 
   const matchedRules = [];
@@ -233,7 +237,7 @@ function evaluateRules(compiledRules, context = {}) {
     if (!rule || rule.enabled === false) {
       continue;
     }
-    const matched = evaluateCondition(rule.condition, factValues);
+    const matched = evaluateCondition(rule.condition, evalFacts);
     if (matched) {
       matchedRules.push({
         id: rule.id,
@@ -249,13 +253,18 @@ function evaluateRules(compiledRules, context = {}) {
   }
 
   if (matchedRules.length === 0) {
+    const defaultOutcome =
+      context.defaultOutcome ||
+      (context.session && context.session.defaultDecision) ||
+      { decision: 'APPROVE', reason: 'NONE' };
+
     return {
-      decision: 'APPROVE',
-      reason_codes: ['NONE'],
+      decision: defaultOutcome.decision || 'APPROVE',
+      reason_codes: [defaultOutcome.reason || 'NONE'],
       matched_rules: [],
       freeze: false,
-      facts: factValues,
-      explanation: 'No rules matched; default decision APPROVE.',
+      facts: responseFacts,
+      explanation: `No rules matched; default decision ${defaultOutcome.decision || 'APPROVE'}.`,
     };
   }
 
@@ -298,7 +307,7 @@ function evaluateRules(compiledRules, context = {}) {
     reason_codes: reasonCodes,
     matched_rules: matchedRules.map((m) => m.id),
     freeze,
-    facts: factValues,
+    facts: responseFacts,
     explanation: `Matched rules: ${summaryParts.join('; ')}.`,
   };
 }
